@@ -130,7 +130,7 @@ INTERNET_PROBE_QUORUM="${LC_VPS_PROBE_QUORUM:-2}"
 # $HOOK_DIR/{pre-apply.d,post-apply.d}/ to extend apply without forking.
 HOOK_DIR="${LC_VPS_HOOK_DIR:-/etc/vps-optimizer.d}"
 EXPORT_FORMAT_VERSION=2
-SCRIPT_VERSION="8.22"
+SCRIPT_VERSION="9.0.0"
 
 # Глобальные флаги (управляются через CLI)
 DRY_RUN=0
@@ -634,7 +634,8 @@ check_internet() {
 # v8.17: run user-provided hook scripts from $HOOK_DIR/<phase>.d/ in lexical
 # order. Non-fatal: a failing hook is logged but never aborts apply.
 run_user_hooks() {
-    local phase="$1" hdir="$HOOK_DIR/${phase}.d" hook
+    local phase="$1"
+    local hdir="$HOOK_DIR/${phase}.d" hook
     [ -d "$hdir" ] || return 0
     if [ "$DRY_RUN" = "1" ]; then
         _log INFO "${GRAY:-}[hook] DRY-RUN: would run ${phase} hooks in $hdir${NC:-}"
@@ -9363,6 +9364,17 @@ harden_ufw() {
 harden_ssh() {
     local sshd_cfg=/etc/ssh/sshd_config
     [ -f "$sshd_cfg" ] || { echo -e "${YELLOW}[!] $sshd_cfg отсутствует — пропуск.${NC}"; return 0; }
+    # v9.0 Zero-Lockout SSH Guard: never disable passwords if no SSH key exists
+    local pass_auth="no" has_key=0
+    if [ -s /root/.ssh/authorized_keys ] && grep -qE '^(ssh-|ecdsa-|sk-)' /root/.ssh/authorized_keys 2>/dev/null; then
+        has_key=1
+    elif [ -n "${SUDO_USER:-}" ] && [ -s "/home/${SUDO_USER}/.ssh/authorized_keys" ] && grep -qE '^(ssh-|ecdsa-|sk-)' "/home/${SUDO_USER}/.ssh/authorized_keys" 2>/dev/null; then
+        has_key=1
+    fi
+    if [ "$has_key" = "0" ] && [ "${FORCE:-0}" != "1" ]; then
+        pass_auth="yes"
+        echo -e "${YELLOW}[!] Zero-Lockout Guard: SSH-ключ не найден в authorized_keys — PasswordAuthentication оставлен yes (используй --force для переопределения).${NC}"
+    fi
     local drop=/etc/ssh/sshd_config.d/99-vps-optimizer-harden.conf
     mkdir -p "$(dirname "$drop")" 2>/dev/null
     cat > "$drop" <<SEOF
@@ -9370,7 +9382,7 @@ harden_ssh() {
 MaxAuthTries 3
 LoginGraceTime 20
 PermitRootLogin prohibit-password
-PasswordAuthentication no
+PasswordAuthentication ${pass_auth}
 PubkeyAuthentication yes
 ClientAliveInterval 300
 ClientAliveCountMax 2
@@ -13257,6 +13269,9 @@ cli_dispatch() {
         stealth-test)   stealth_test_command "${args[@]}" ;;
         fingerprint-audit) fingerprint_audit_command "${args[@]}" ;;
         audit-syslog)   audit_syslog_command "${args[0]:-}" ;;
+        port-cloak)     port_cloak_command "${args[0]:-status}" ;;
+        tspu-shield)    tspu_shield_command "${args[@]}" ;;
+        xray-guard)     xray_guard_command "${args[@]}" ;;
         backup-config)  backup_config_command "${args[0]:-}" ;;
         playbook)       playbook_command "${args[0]:-list}" ;;
         health-watch)   health_watch_command "${args[0]:-status}" ;;
@@ -13615,6 +13630,7 @@ _nnw_set_conf() {
 _menu_network_tuning() {
     while true; do
         clear 2>/dev/null || true
+        # shellcheck source=/dev/null
         [ -f "$NOISE_CONF" ] && { set -a; . "$NOISE_CONF" 2>/dev/null; set +a; }
         local cur_q cur_cc avail
         cur_q=$(sysctl -n net.core.default_qdisc 2>/dev/null)
@@ -13654,6 +13670,454 @@ _menu_network_tuning() {
     done
 }
 
+
+# ==============================================================================
+# v9.0 CHIMERA-APEX — Stealth Port-Cloak, TSPU/ML-DPI Shield & Xray-core Guard
+# ==============================================================================
+CLOAK_ALLOW_TCP="${CLOAK_ALLOW_TCP:-443}"
+CLOAK_ALLOW_UDP="${CLOAK_ALLOW_UDP:-443}"
+CLOAK_SSH_RATE="${CLOAK_SSH_RATE:-4/minute}"
+CLOAK_BLOCK_EGRESS_ABUSE="${CLOAK_BLOCK_EGRESS_ABUSE:-1}"
+TSPU_MSS_CLAMP="${TSPU_MSS_CLAMP:-1340}"
+CLOAK_NFT_FILE="/etc/nftables.d/99-noble-cloak.nft"
+TSPU_MSS_NFT_FILE="/etc/nftables.d/98-noble-tspu-mss.nft"
+
+_cloak_detect_ssh_ports() {
+    local ports="" p=""
+    if [ -f /etc/ssh/sshd_config ]; then
+        p=$(awk '/^[[:space:]]*Port[[:space:]]+[0-9]+/{print $2}' /etc/ssh/sshd_config 2>/dev/null | tr '\n' ' ')
+        ports="${ports} ${p}"
+    fi
+    if [ -d /etc/ssh/sshd_config.d ]; then
+        p=$(awk '/^[[:space:]]*Port[[:space:]]+[0-9]+/{print $2}' /etc/ssh/sshd_config.d/*.conf 2>/dev/null | tr '\n' ' ')
+        ports="${ports} ${p}"
+    fi
+    if [ -n "${SSH_CONNECTION:-}" ]; then
+        p=$(echo "$SSH_CONNECTION" | awk '{print $4}')
+        [ -n "$p" ] && ports="${ports} ${p}"
+    fi
+    ports=$(echo "$ports" | tr ' ' '\n' | grep -E '^[0-9]+$' | sort -un | tr '\n' ' ' | sed 's/ *$//')
+    [ -z "$ports" ] && ports="22"
+    echo "$ports"
+}
+
+_cloak_join_csv() {
+    echo "$*" | tr ', ' '\n' | grep -E '^[0-9]+(-[0-9]+)?$' | sort -u | paste -sd ',' -
+}
+
+_cloak_install_persistence() {
+    local svc="/etc/systemd/system/noble-cloak.service"
+    [ -d /etc/systemd/system ] || return 0
+    cat > "$svc" <<'CEOF'
+[Unit]
+Description=noble-net-warp v9.0 Stealth Port-Cloak & TSPU MSS Shield
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'for f in /etc/nftables.d/98-noble-tspu-mss.nft /etc/nftables.d/99-noble-cloak.nft; do [ -f "$f" ] && nft -f "$f"; done'
+
+[Install]
+WantedBy=multi-user.target
+CEOF
+    systemctl daemon-reload 2>/dev/null || true
+    systemctl enable noble-cloak.service >/dev/null 2>&1 || true
+}
+
+port_cloak_status() {
+    echo -e "${CYAN}${BOLD}=== 🛡️ Port-Cloak v9.0 Stealth Firewall Status ===${NC}"
+    if command -v nft >/dev/null 2>&1 && nft list table inet noble_cloak >/dev/null 2>&1; then
+        echo -e "  Status       : ${GREEN}ACTIVE (nftables inet noble_cloak, Zero-RST DROP)${NC}"
+        echo -e "  SSH Ports    : $(_cloak_detect_ssh_ports)"
+        echo -e "  Allow TCP    : ${CLOAK_ALLOW_TCP}"
+        echo -e "  Allow UDP    : ${CLOAK_ALLOW_UDP}"
+        echo -e "  SSH RateLimit: ${CLOAK_SSH_RATE}"
+        echo -e "  Cloud Egress : $([ "$CLOAK_BLOCK_EGRESS_ABUSE" = "1" ] && echo "PROTECTED (blocks 169.254.169.254 & SMTP 25/465/587)" || echo "disabled")"
+    else
+        echo -e "  Status       : ${YELLOW}INACTIVE${NC}"
+        echo -e "  Hint         : sudo noble-warp port-cloak apply"
+    fi
+    if command -v ss >/dev/null 2>&1; then
+        echo ""
+        echo -e "${BOLD}Listening public sockets (0.0.0.0 / ::):${NC}"
+        ss -tlnup 2>/dev/null | awk 'NR==1 || $5 ~ /(0\.0\.0\.0|\*|\[::\])/' | head -n 15
+    fi
+}
+
+port_cloak_off() {
+    if [ "$DRY_RUN" = "1" ]; then
+        echo -e "${GRAY}[DRY-RUN] Would remove nftables table inet noble_cloak and $CLOAK_NFT_FILE${NC}"
+        return 0
+    fi
+    if command -v nft >/dev/null 2>&1; then
+        nft delete table inet noble_cloak 2>/dev/null || true
+    fi
+    rm -f "$CLOAK_NFT_FILE"
+    _audit port-cloak "action=off"
+    echo -e "${YELLOW}[*] Port-Cloak отключён (таблица inet noble_cloak удалена).${NC}"
+}
+
+port_cloak_apply() {
+    if ! command -v nft >/dev/null 2>&1; then
+        if command -v apt-get >/dev/null 2>&1 && [ "$DRY_RUN" != "1" ]; then
+            apt-get update -qq && apt-get install -yq nftables >/dev/null 2>&1 || true
+        fi
+    fi
+    if ! command -v nft >/dev/null 2>&1; then
+        echo -e "${RED}[!] nftables (nft) не найден. Установите пакет nftables.${NC}"
+        return 1
+    fi
+
+    local ssh_ports tcp_csv udp_csv ssh_csv
+    ssh_ports=$(_cloak_detect_ssh_ports)
+    ssh_csv=$(_cloak_join_csv "$ssh_ports")
+    tcp_csv=$(_cloak_join_csv "$CLOAK_ALLOW_TCP")
+    udp_csv=$(_cloak_join_csv "$CLOAK_ALLOW_UDP")
+
+    local egress_rules=""
+    if [ "$CLOAK_BLOCK_EGRESS_ABUSE" = "1" ]; then
+        egress_rules="
+        ip daddr 169.254.169.254/32 counter drop comment \"block-cloud-metadata-ssrf\"
+        tcp dport { 25, 465, 587 } counter drop comment \"block-outbound-smtp-abuse\""
+    fi
+
+    local nft_payload
+    nft_payload="# noble-net-warp v9.0 CHIMERA-APEX Stealth Port-Cloak
+table inet noble_cloak
+delete table inet noble_cloak
+table inet noble_cloak {
+    chain input {
+        type filter hook input priority -10; policy drop;
+        iifname \"lo\" accept
+        ct state established,related accept
+        ct state invalid counter drop comment \"drop-invalid-state\"
+
+        # Wire-speed anti-scan: drop Xmas / Null / SYN-FIN / SYN-RST probes
+        tcp flags & (fin|syn|rst|psh|ack|urg) == 0 counter drop comment \"drop-null-scan\"
+        tcp flags & (fin|psh|urg) == (fin|psh|urg) counter drop comment \"drop-xmas-scan\"
+        tcp flags & (syn|fin) == (syn|fin) counter drop comment \"drop-syn-fin-scan\"
+        tcp flags & (syn|rst) == (syn|rst) counter drop comment \"drop-syn-rst-scan\"
+
+        # PMTUD-safe ICMP (keeps tunnels healthy, drops redirects/timestamps)
+        icmp type { destination-unreachable, time-exceeded } accept
+        icmpv6 type { destination-unreachable, packet-too-big, time-exceeded, nd-router-advert, nd-neighbor-solicit, nd-neighbor-advert } accept
+
+        # Protected SSH with kernel-level per-IP brute-force rate limiter
+        tcp dport { ${ssh_csv} } ct state new meter ssh_guard { ip saddr limit rate ${CLOAK_SSH_RATE} burst 6 packets } accept comment \"ssh-ratelimited\"
+        tcp dport { ${ssh_csv} } ct state new meter ssh_guard6 { ip6 saddr limit rate ${CLOAK_SSH_RATE} burst 6 packets } accept comment \"ssh6-ratelimited\"
+
+        # Allowed stealth proxy / web ports
+        $([ -n "$tcp_csv" ] && echo "tcp dport { ${tcp_csv} } accept comment \"allow-tcp-cloak\"")
+        $([ -n "$udp_csv" ] && echo "udp dport { ${udp_csv} } accept comment \"allow-udp-cloak\"")
+
+        # Zero-RST silent drop for everything else
+        counter drop comment \"stealth-zero-rst-drop\"
+    }
+
+    chain output {
+        type filter hook output priority 0; policy accept;${egress_rules}
+    }
+}
+"
+
+    if [ "$DRY_RUN" = "1" ]; then
+        echo -e "${CYAN}[DRY-RUN] Generated nftables Port-Cloak policy:${NC}"
+        echo "$nft_payload"
+        return 0
+    fi
+
+    mkdir -p "$(dirname "$CLOAK_NFT_FILE")"
+    printf '%s\n' "$nft_payload" > "$CLOAK_NFT_FILE"
+
+    if ! nft -c -f "$CLOAK_NFT_FILE" 2>/dev/null; then
+        echo -e "${RED}[!] Проверка синтаксиса nftables не прошла — правила не применены.${NC}"
+        rm -f "$CLOAK_NFT_FILE"
+        return 1
+    fi
+
+    nft -f "$CLOAK_NFT_FILE"
+    if [ "${NO_ROLLBACK:-0}" != "1" ] && ! check_internet >/dev/null 2>&1; then
+        echo -e "${RED}[!] Потеряна связность после Port-Cloak — мгновенный авто-откат!${NC}"
+        nft delete table inet noble_cloak 2>/dev/null || true
+        rm -f "$CLOAK_NFT_FILE"
+        return 1
+    fi
+
+    _cloak_install_persistence
+    _audit port-cloak "action=apply ssh=${ssh_csv} tcp=${tcp_csv} udp=${udp_csv}"
+    echo -e "${GREEN}${BOLD}[+] Port-Cloak v9.0 активирован (Zero-RST DROP).${NC}"
+    echo -e "    SSH: ${BOLD}${ssh_csv}${NC} (rate-limit ${CLOAK_SSH_RATE}) · TCP: ${BOLD}${tcp_csv:-none}${NC} · UDP: ${BOLD}${udp_csv:-none}${NC}"
+}
+
+port_cloak_command() {
+    local sub="${1:-status}"
+    case "$sub" in
+        apply|on|enable)   port_cloak_apply ;;
+        off|disable|reset) port_cloak_off ;;
+        status|ports)      port_cloak_status ;;
+        *)
+            echo -e "${YELLOW}Usage: port-cloak <apply|status|off>${NC}"
+            echo "  Env: CLOAK_ALLOW_TCP='443' CLOAK_ALLOW_UDP='443' CLOAK_SSH_RATE='4/minute'"
+            return 1
+            ;;
+    esac
+}
+
+tspu_shield_apply() {
+    echo -e "${CYAN}${BOLD}[*] Применяем TSPU / ML-DPI Shield v9.0 (L4 Fingerprint Lock + MSS Clamping)...${NC}"
+    # 1. Full-Stack L4 Fingerprint Normalization (matches standard Linux/Chrome/iOS stacks)
+    sysctl_safe "net.ipv4.ip_default_ttl" "64"
+    sysctl_safe "net.ipv4.tcp_timestamps" "1"
+    sysctl_safe "net.ipv4.tcp_sack" "1"
+    sysctl_safe "net.ipv4.tcp_window_scaling" "1"
+    sysctl_safe "net.ipv4.tcp_ecn" "2"
+    sysctl_safe "net.ipv4.tcp_syncookies" "1"
+    sysctl_safe "net.ipv4.icmp_echo_ignore_broadcasts" "1"
+    sysctl_safe "net.ipv4.conf.all.accept_redirects" "0"
+    sysctl_safe "net.ipv4.conf.default.accept_redirects" "0"
+    sysctl_safe "net.ipv4.conf.all.send_redirects" "0"
+    sysctl_safe "net.ipv4.conf.all.rp_filter" "2"
+
+    # 2. Cascade TCP MSS Clamping (defeats 16KB TCP-stream throttling & PMTUD blackholes)
+    local mss="${TSPU_MSS_CLAMP:-1340}"
+    if ! echo "$mss" | grep -qE '^[0-9]+$' || [ "$mss" -lt 1200 ] || [ "$mss" -gt 1460 ]; then
+        mss=1340
+    fi
+    local mss_nft="# noble-net-warp v9.0 TSPU Cascade MSS Clamp
+table inet noble_tspu_mss
+delete table inet noble_tspu_mss
+table inet noble_tspu_mss {
+    chain forward {
+        type filter hook forward priority mangle; policy accept;
+        tcp flags syn tcp option maxseg size set ${mss}
+    }
+    chain postrouting {
+        type filter hook postrouting priority mangle; policy accept;
+        tcp flags syn tcp option maxseg size set ${mss}
+    }
+}
+"
+    if [ "$DRY_RUN" = "1" ]; then
+        echo -e "${GRAY}[DRY-RUN] Would apply TCP MSS clamp=${mss} via nftables inet noble_tspu_mss${NC}"
+        return 0
+    fi
+    if command -v nft >/dev/null 2>&1; then
+        mkdir -p "$(dirname "$TSPU_MSS_NFT_FILE")"
+        printf '%s\n' "$mss_nft" > "$TSPU_MSS_NFT_FILE"
+        if nft -c -f "$TSPU_MSS_NFT_FILE" 2>/dev/null; then
+            nft -f "$TSPU_MSS_NFT_FILE"
+            _cloak_install_persistence
+            echo -e "${GREEN}[+] TCP MSS Clamping активирован: ${mss} байт (nftables inet noble_tspu_mss).${NC}"
+        else
+            rm -f "$TSPU_MSS_NFT_FILE"
+            echo -e "${YELLOW}[!] nftables MSS clamp не поддержан ядром — пропуск.${NC}"
+        fi
+    elif command -v iptables >/dev/null 2>&1; then
+        iptables -t mangle -C POSTROUTING -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss "$mss" 2>/dev/null || \
+            iptables -t mangle -A POSTROUTING -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss "$mss" 2>/dev/null || true
+        echo -e "${GREEN}[+] TCP MSS Clamping активирован: ${mss} байт (iptables mangle).${NC}"
+    fi
+    _audit tspu-shield "action=apply mss=${mss}"
+}
+
+tspu_shield_off() {
+    if [ "$DRY_RUN" = "1" ]; then
+        echo -e "${GRAY}[DRY-RUN] Would remove inet noble_tspu_mss${NC}"
+        return 0
+    fi
+    command -v nft >/dev/null 2>&1 && nft delete table inet noble_tspu_mss 2>/dev/null || true
+    rm -f "$TSPU_MSS_NFT_FILE"
+    _audit tspu-shield "action=off"
+    echo -e "${YELLOW}[*] TSPU MSS Clamping отключён.${NC}"
+}
+
+tspu_shield_audit() {
+    local want_json="${JSON:-0}"
+    while [ $# -gt 0 ]; do
+        [ "$1" = "--json" ] && want_json=1
+        shift
+    done
+
+    local score=0 cc qdisc ttl syncookies cloak_active=0 mss_active=0 exposed_panels=0
+    cc=$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo "unknown")
+    qdisc=$(sysctl -n net.core.default_qdisc 2>/dev/null || echo "unknown")
+    ttl=$(sysctl -n net.ipv4.ip_default_ttl 2>/dev/null || echo "0")
+    syncookies=$(sysctl -n net.ipv4.tcp_syncookies 2>/dev/null || echo "0")
+
+    case "$cc" in bbr|bbr2|bbr3) score=$((score + 20)) ;; esac
+    case "$qdisc" in fq|fq_codel|cake) score=$((score + 15)) ;; esac
+    [ "$ttl" = "64" ] && score=$((score + 15))
+    [ "$syncookies" = "1" ] && score=$((score + 10))
+
+    if command -v nft >/dev/null 2>&1 && nft list table inet noble_cloak >/dev/null 2>&1; then
+        cloak_active=1; score=$((score + 20))
+    fi
+    if command -v nft >/dev/null 2>&1 && nft list table inet noble_tspu_mss >/dev/null 2>&1; then
+        mss_active=1; score=$((score + 10))
+    fi
+
+    if command -v ss >/dev/null 2>&1; then
+        exposed_panels=$(ss -tln 2>/dev/null | awk '$4 ~ /(0\.0\.0\.0|\*|\[::\]):(2053|2096|3000|8080|9090|54321)$/' | wc -l | tr -d ' ')
+    fi
+    [ "${exposed_panels:-0}" -eq 0 ] && score=$((score + 10))
+
+    if [ "$want_json" = "1" ]; then
+        printf '{"score":%d,"cc":"%s","qdisc":"%s","ttl":%s,"syncookies":%s,"port_cloak":%d,"mss_clamp":%d,"exposed_panels":%d}\n' \
+            "$score" "$cc" "$qdisc" "${ttl:-0}" "${syncookies:-0}" "$cloak_active" "$mss_active" "${exposed_panels:-0}"
+        return 0
+    fi
+
+    echo -e "${CYAN}${BOLD}=== 🛡️ TSPU & Cloud Stealth Readiness Audit (v9.0) ===${NC}"
+    echo -e "  Congestion Control : ${BOLD}$cc${NC} $(case "$cc" in bbr*) echo "${GREEN}(+20)${NC}";; *) echo "${YELLOW}(0 — рекомендуется bbr/bbr3)${NC}";; esac)"
+    echo -e "  Default qdisc      : ${BOLD}$qdisc${NC} $(case "$qdisc" in fq|fq_codel|cake) echo "${GREEN}(+15)${NC}";; *) echo "${YELLOW}(0 — рекомендуется fq/cake)${NC}";; esac)"
+    echo -e "  IP Default TTL     : ${BOLD}$ttl${NC} $([ "$ttl" = "64" ] && echo "${GREEN}(+15 L4 Lock)${NC}" || echo "${YELLOW}(0 — ожидается 64)${NC}")"
+    echo -e "  TCP SYN Cookies    : ${BOLD}$syncookies${NC} $([ "$syncookies" = "1" ] && echo "${GREEN}(+10)${NC}" || echo "${YELLOW}(0)${NC}")"
+    echo -e "  Port-Cloak (ZeroRST): $([ "$cloak_active" = "1" ] && echo "${GREEN}ACTIVE (+20)${NC}" || echo "${YELLOW}INACTIVE (0)${NC}")"
+    echo -e "  TSPU MSS Clamping  : $([ "$mss_active" = "1" ] && echo "${GREEN}ACTIVE (+10)${NC}" || echo "${YELLOW}INACTIVE (0)${NC}")"
+    echo -e "  Exposed Admin Ports: ${BOLD}${exposed_panels}${NC} $([ "$exposed_panels" -eq 0 ] && echo "${GREEN}(+10 Zero-Exposure)${NC}" || echo "${RED}(0 — закрой панели на 127.0.0.1!)${NC}")"
+    echo ""
+    echo -e "  ${BOLD}Stealth Readiness Score: ${score}/100${NC}"
+}
+
+tspu_shield_command() {
+    local sub="${1:-status}"; shift || true
+    case "$sub" in
+        apply|on|enable) tspu_shield_apply ;;
+        off|disable)     tspu_shield_off ;;
+        audit|status)    tspu_shield_audit "$@" ;;
+        *)
+            echo -e "${YELLOW}Usage: tspu-shield <apply|audit|status|off> [--json]${NC}"
+            return 1
+            ;;
+    esac
+}
+
+xray_guard_check() {
+    local cfg="${1:-}"
+    if [ -z "$cfg" ] || [ ! -f "$cfg" ]; then
+        echo -e "${RED}[!] Укажите путь к JSON-конфигу Xray: xray-guard check /path/to/config.json${NC}"
+        return 1
+    fi
+    local warns=0
+    echo -e "${CYAN}${BOLD}=== 🔍 Xray-core 2026+ Anti-DPI Config Audit: $cfg ===${NC}"
+    if grep -q '"xPaddingPlacement"[[:space:]]*:[[:space:]]*"query"' "$cfg" 2>/dev/null; then
+        echo -e "  ${RED}[FAIL]${NC} Найден баг xPaddingPlacement=\"query\" — замените на \"header\" или \"cookie\"!"
+        warns=$((warns + 1))
+    else
+        echo -e "  ${GREEN}[PASS]${NC} Нет уязвимого xPaddingPlacement=\"query\""
+    fi
+    if grep -qE '"fragment"[[:space:]]*:|"noises"[[:space:]]*:' "$cfg" 2>/dev/null && ! grep -q '"finalmask"' "$cfg" 2>/dev/null; then
+        echo -e "  ${YELLOW}[WARN]${NC} Устаревший freedom.fragment/noises — в Xray 2026+ переносите в streamSettings.finalmask."
+        warns=$((warns + 1))
+    else
+        echo -e "  ${GREEN}[PASS]${NC} Нет устаревших freedom.fragment без finalmask"
+    fi
+    if grep -q '"bittorrent"' "$cfg" 2>/dev/null; then
+        echo -e "  ${GREEN}[PASS]${NC} Присутствует правило блокировки bittorrent (облачная гигиена)"
+    else
+        echo -e "  ${YELLOW}[WARN]${NC} Не найдено правило блокировки bittorrent (риск бана VPS/облака)"
+        warns=$((warns + 1))
+    fi
+    if grep -q 'geoip:private' "$cfg" 2>/dev/null || grep -q '169.254.169.254' "$cfg" 2>/dev/null; then
+        echo -e "  ${GREEN}[PASS]${NC} Присутствует блокировка geoip:private / cloud metadata"
+    else
+        echo -e "  ${YELLOW}[WARN]${NC} Не найдена блокировка geoip:private (риск SSRF на 169.254.169.254)"
+        warns=$((warns + 1))
+    fi
+    echo -e "  Итог: ${BOLD}${warns}${NC} замечание(й)."
+    return 0
+}
+
+xray_guard_command() {
+    local sub="${1:-help}"; shift || true
+    case "$sub" in
+        check) xray_guard_check "${1:-}" ;;
+        snippet-finalmask)
+            cat <<'XEOF'
+{
+  "streamSettings": {
+    "network": "xhttp",
+    "security": "reality",
+    "xhttpSettings": {
+      "path": "/assets/v2/telemetry",
+      "mode": "auto",
+      "extra": {
+        "xPaddingBytes": "100-1000",
+        "xPaddingPlacement": "header",
+        "xmux": { "maxConcurrency": "16-32", "cMaxReuseTimes": "64-128" }
+      }
+    },
+    "finalmask": {
+      "tcp": [
+        { "type": "fragment", "settings": { "packets": "tlshello", "length": "10-20", "interval": "10-20" } }
+      ]
+    }
+  }
+}
+XEOF
+            ;;
+        snippet-selfsteal)
+            cat <<'NEOF'
+server {
+    listen unix:/dev/shm/nginx-selfsteal.sock ssl http2 proxy_protocol;
+    server_name docs.example-domain.tld;
+    set_real_ip_from unix:;
+    real_ip_header proxy_protocol;
+    ssl_protocols TLSv1.3;
+    root /var/www/decoy-site;
+    index index.html;
+    add_header Strict-Transport-Security "max-age=63072000; includeSubDomains" always;
+    add_header X-Content-Type-Options "nosniff" always;
+    location / { try_files $uri $uri/ =404; }
+}
+NEOF
+            ;;
+        *)
+            echo -e "${YELLOW}Usage: xray-guard <check config.json | snippet-finalmask | snippet-selfsteal>${NC}"
+            return 0
+            ;;
+    esac
+}
+
+_menu_security_tspu() {
+    while true; do
+        clear 2>/dev/null || true
+        echo -e "${CYAN}${BOLD}=== 🛡️ Security & TSPU Shield (v9.0 CHIMERA-APEX) ===${NC}"
+        echo -e "${GRAY}  Zero-RST Port-Cloak · Cascade MSS Clamping · Cloud Hygiene · Xray 2026+ Audit${NC}"
+        echo ""
+        echo -e "  ${GREEN}[1]${NC} 🛡️  ${BOLD}Port-Cloak: Включить${NC} (Zero-RST DROP + SSH rate-limit + Cloud Egress)"
+        echo -e "  ${CYAN}[2]${NC} 🔍 Port-Cloak: Статус и открытые порты"
+        echo -e "  ${YELLOW}[3]${NC} ↩  Port-Cloak: Выключить"
+        echo -e "  ${GRAY}  ──────────────────────────────────────────────${NC}"
+        echo -e "  ${GREEN}[4]${NC} 🚀 ${BOLD}TSPU Shield: Включить${NC} (L4 Fingerprint Lock + MSS Clamp ${TSPU_MSS_CLAMP})"
+        echo -e "  ${CYAN}[5]${NC} 📊 TSPU Shield: Аудит готовности (Stealth Score 0-100)"
+        echo -e "  ${YELLOW}[6]${NC} ↩  TSPU Shield: Отключить MSS Clamp"
+        echo -e "  ${GRAY}  ──────────────────────────────────────────────${NC}"
+        echo -e "  ${MAGENTA}[7]${NC} 🔐 Harden SSH + UFW + Security Updates (с защитой от блокировки SSH)"
+        echo -e "  ${MAGENTA}[8]${NC} 🧬 Xray-guard: Показать шаблон XHTTP + REALITY + FinalMask (2026+)"
+        echo -e "  ${MAGENTA}[9]${NC} 🌐 Xray-guard: Показать шаблон Nginx Self-Steal (Unix-сокет)"
+        echo -e "  ${GRAY}[0]${NC} ↩  Назад"
+        echo ""
+        local sc
+        read -r -p "Выбор: " sc
+        case "${sc:-}" in
+            1) port_cloak_apply; read -r -p "Enter..." _ ;;
+            2) port_cloak_status; read -r -p "Enter..." _ ;;
+            3) port_cloak_off; read -r -p "Enter..." _ ;;
+            4) tspu_shield_apply; read -r -p "Enter..." _ ;;
+            5) tspu_shield_audit; read -r -p "Enter..." _ ;;
+            6) tspu_shield_off; read -r -p "Enter..." _ ;;
+            7) harden_command all; read -r -p "Enter..." _ ;;
+            8) xray_guard_command snippet-finalmask; read -r -p "Enter..." _ ;;
+            9) xray_guard_command snippet-selfsteal; read -r -p "Enter..." _ ;;
+            0) return 0 ;;
+            *) : ;;
+        esac
+    done
+}
+
 main_menu() {
     while true; do
         print_header
@@ -13684,6 +14148,7 @@ main_menu() {
         echo -e "  ${YELLOW}[6]${NC} 📦 ${BOLD}Misc${NC}         install · export · import · update"
         echo -e "  ${MAGENTA}[7]${NC} 🤖 ${BOLD}AI Network${NC}   nettune · grade · dna · BDP-autosize"
         echo -e "  ${BLUE:-${CYAN}}[9]${NC} 🚦 ${BOLD}Network Tuning${NC} qdisc(fq+/noble) · BBR · ${GREEN}BBRv3-install${NC}"
+        echo -e "  ${GREEN}[10]${NC} 🛡️  ${BOLD}Security & TSPU${NC} port-cloak(Zero-RST) · MSS · xray-guard"
         echo -e "  ${RED}[8]${NC} ↩  ${BOLD}Reset all${NC}    откат всех изменений"
         echo -e "  ${GRAY}[0]${NC} ❌ ${BOLD}Выход${NC}"
         echo -e "${BOLD}${MAGENTA}└───────────────────────────────────────────────────────┘${NC}"
@@ -13699,6 +14164,7 @@ main_menu() {
             7) _menu_ai ;;
             8) reset_all ;;
             9) _menu_network_tuning ;;
+            10) _menu_security_tspu ;;
             0) exit 0 ;;
             # v8.7: backward-compat — старые номера (1-12) тоже работают, для
             # пользователей с muscle memory v8.6.
@@ -13995,6 +14461,9 @@ if [ $# -gt 0 ]; then
         "l4s status"|"l4s help")    l4s_command "$2";  exit $? ;;
         "dscp status"|"dscp help")  dscp_command "$2"; exit $? ;;
         "ech status"|"ech help"|"ech check") ech_command "$2"; exit $? ;;
+        "port-cloak status"|"port-cloak ports") shift; port_cloak_command "$1"; exit $? ;;
+        "tspu-shield status"|"tspu-shield audit") shift; tspu_shield_command "$@"; exit $? ;;
+        "xray-guard check"|"xray-guard snippet-finalmask"|"xray-guard snippet-selfsteal"|"xray-guard help"|"xray-guard ") shift; xray_guard_command "$@"; exit $? ;;
     esac
     check_root
     cli_dispatch "$@"

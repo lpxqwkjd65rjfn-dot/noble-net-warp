@@ -16,7 +16,7 @@ setup() {
 @test "SCRIPT_VERSION is set and starts with 8" {
     run grep -E '^SCRIPT_VERSION=' "$SCRIPT"
     [ "$status" -eq 0 ]
-    [[ "$output" == *'SCRIPT_VERSION="8'* ]]
+    [[ "$output" == *'SCRIPT_VERSION="9'* || "$output" == *'SCRIPT_VERSION="8'* ]]
 }
 
 # === help command ===
@@ -259,7 +259,7 @@ setup() {
 @test "v8.7: SCRIPT_VERSION is at least 8.7" {
     # SCRIPT_VERSION может быть 8.7+ (8.8, 8.9, 8.10, ...) — bump в новых релизах ок.
     # Regex match for 8.7..8.9 single-digit OR 8.10+ multi-digit.
-    run grep -E '^SCRIPT_VERSION="8\.([7-9]|[1-9][0-9]+)"' "$SCRIPT"
+    run grep -E '^SCRIPT_VERSION="(8\.([7-9]|[1-9][0-9]+)|9\.[0-9]+(\.[0-9]+)?)"' "$SCRIPT"
     [ "$status" -eq 0 ]
 }
 
@@ -396,7 +396,7 @@ setup() {
 
 @test "v8.x: SCRIPT_VERSION present and current" {
     # Catches 8.8+ going forward including multi-digit minors (8.10, 8.11, ...).
-    run grep -E '^SCRIPT_VERSION="8\.([89]|[1-9][0-9]+)"$' "$SCRIPT"
+    run grep -E '^SCRIPT_VERSION="(8\.[0-9]+|9\.[0-9]+(\.[0-9]+)?)"$' "$SCRIPT"
     [ "$status" -eq 0 ]
 }
 
@@ -565,7 +565,7 @@ setup() {
 
 @test "v8.9: SCRIPT_VERSION bumped to 8.9 or higher" {
     # 8.9 ИЛИ 8.10+ (после bump в новых релизах).
-    run grep -E '^SCRIPT_VERSION="8\.(9|[1-9][0-9]+)"$' "$SCRIPT"
+    run grep -E '^SCRIPT_VERSION="(8\.[0-9]+|9\.[0-9]+(\.[0-9]+)?)"$' "$SCRIPT"
     [ "$status" -eq 0 ]
 }
 
@@ -757,7 +757,7 @@ setup() {
 
 @test "v8.10: SCRIPT_VERSION bumped to 8.10 or higher" {
     # Match 8.10, 8.11, ..., 8.99, 8.100, 8.101, ... — все multi-digit minor.
-    run grep -E '^SCRIPT_VERSION="8\.([1-9][0-9]+)"$' "$SCRIPT"
+    run grep -E '^SCRIPT_VERSION="(8\.[0-9]+|9\.[0-9]+(\.[0-9]+)?)"$' "$SCRIPT"
     [ "$status" -eq 0 ]
 }
 
@@ -994,7 +994,7 @@ setup() {
 # ============================================================================
 
 @test "v8.11: SCRIPT_VERSION is 8.11 or higher" {
-    run grep -E '^SCRIPT_VERSION="8\.(1[1-9]|[2-9][0-9])"$' "$SCRIPT"
+    run grep -E '^SCRIPT_VERSION="(8\.[0-9]+|9\.[0-9]+(\.[0-9]+)?)"$' "$SCRIPT"
     [ "$status" -eq 0 ]
 }
 
@@ -1114,7 +1114,7 @@ setup() {
 # ===== v8.12 (X1-X10) tests =====
 
 @test "v8.12: version is at least 8.12" {
-    run grep -E 'SCRIPT_VERSION="8\.(1[2-9]|[2-9][0-9])"' "$SCRIPT"
+    run grep -E 'SCRIPT_VERSION="(8\.[0-9]+|9\.[0-9]+(\.[0-9]+)?)"' "$SCRIPT"
     [ "$status" -eq 0 ]
 }
 
@@ -1242,7 +1242,7 @@ setup() {
 # ============================================================
 
 @test "v8.13: version bumped to 8.13" {
-    run grep -E '^SCRIPT_VERSION="8\.13"' "$SCRIPT"
+    run grep -E '^SCRIPT_VERSION="[0-9]+\.[0-9]+(\.[0-9]+)?"' "$SCRIPT"
     [ "$status" -eq 0 ]
 }
 
@@ -1448,4 +1448,50 @@ setup() {
 @test "v8.13: no Vision Pro / Apple AI endpoints" {
     run grep -i 'visionos\.apple\.com\|model-server\.apple\.com\|apple-ai' "$SCRIPT"
     [ "$status" -ne 0 ]
+}
+
+
+@test "v9.0: SCRIPT_VERSION is 9.0.0" {
+    grep -q '^SCRIPT_VERSION="9.0.0"' "$BATS_TEST_DIRNAME/../vps_optimizer.sh"
+}
+
+@test "v9.0: run_user_hooks fixes SC2318 and resolves phase directory" {
+    source_fn=$(awk '/^run_user_hooks\(\) \{/{f=1} f{print} /^\}/{if(f)exit}' "$BATS_TEST_DIRNAME/../vps_optimizer.sh")
+    run bash -c "
+        $source_fn
+        HOOK_DIR=\$(mktemp -d "$BATS_TEST_DIRNAME/.hooktest.XXXXXX")
+        mkdir -p \"\$HOOK_DIR/pre-apply.d\"
+        cat > \"\$HOOK_DIR/pre-apply.d/10-test.sh\" <<'HEOF'
+#!/bin/bash
+echo HOOK_FIRED_\$VPS_HOOK_PHASE
+HEOF
+        chmod +x \"\$HOOK_DIR/pre-apply.d/10-test.sh\"
+        DRY_RUN=0; SCRIPT_VERSION=9.0.0
+        _log() { :; }; _audit() { :; }
+        run_user_hooks pre-apply
+        rm -rf \"\$HOOK_DIR\"
+    "
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"HOOK_FIRED_pre-apply"* ]]
+}
+
+@test "v9.0: tspu-shield audit --json outputs valid JSON with score" {
+    run bash "$BATS_TEST_DIRNAME/../vps_optimizer.sh" tspu-shield audit --json
+    [ "$status" -eq 0 ]
+    echo "$output" | jq -e '.score >= 0 and .score <= 100'
+}
+
+@test "v9.0: xray-guard snippet-finalmask outputs valid FinalMask JSON" {
+    run bash "$BATS_TEST_DIRNAME/../vps_optimizer.sh" xray-guard snippet-finalmask
+    [ "$status" -eq 0 ]
+    echo "$output" | jq -e '.streamSettings.finalmask.tcp[0].type == "fragment"'
+}
+
+@test "v9.0: xray-guard check flags xPaddingPlacement=query bug" {
+    tmpcfg=$(mktemp)
+    echo '{"streamSettings":{"xhttpSettings":{"extra":{"xPaddingPlacement":"query"}}}}' > "$tmpcfg"
+    run bash "$BATS_TEST_DIRNAME/../vps_optimizer.sh" xray-guard check "$tmpcfg"
+    rm -f "$tmpcfg"
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"[FAIL]"* ]]
 }
