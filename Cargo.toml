@@ -1,0 +1,17 @@
+[package]
+name = "noble-net"
+version = "4.0.0"
+edition = "2021"
+description = "Noble-Net v4.0.0 Singularity: AI/ML Global Benchmark & Auto-Apply + Adaptive 5-Theme Linux TUI (Nord/Tokyo/Catppuccin/Cyber/Mono + Braille Charts) + 20 Frontier Engines (Echelons I-IV) + Global Self-Audit"
+license = "MIT"
+repository = "https://github.com/lpxqwkjd65rjfn-dot/noble-net-warp"
+
+[dependencies]
+# Zero external dependencies in v4.0.0: compiles offline on Rust 1.63+ (~1 MB stripped binary)
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
